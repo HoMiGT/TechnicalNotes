@@ -302,6 +302,16 @@ PYBIND11_MODULE(_custom_core, m){
     // img = np.array([[[0,0,255],[0,255,0]]], dtype=np.int8)
     // gray = pyext.grayscale(img)
     m.def("grayscale", [](py::array_t<unsigned char, py::array::c_style> input){
+        // 以下所有方式均需内存连续，且禁止隐式转换
+        // numpy判断是否连续： arr.flags.c_contiguous
+        // numpy内存连续转换： np.ascontiguousarray(arr, dtype=np.uint8)
+        // 
+        // request 返回数组的缓冲区信息，包括数据指针、形状、步长等
+        // request(true) // 要求数组可写，只读时抛出异常
+        // auto info = input.request(true);
+        // auto* data = static_cast<double*>(info.ptr);
+        // double* data1 = input.mutable_data(); // 获取可写指针，不可写会抛错
+        // const double* data2 = input.data();  // 仅获取只读指针
         auto img = input.request();
         if (img.ndim!=3 || img.shape[2] !=3 || img.shape[0] <= 0 || img.shape[1] <=0)
             throw py::value_error("expected a non-empty uint8 array with shape (height, width, 3) in BGR order");
@@ -316,7 +326,7 @@ PYBIND11_MODULE(_custom_core, m){
 }
 ```
 
-## 3. pyext/__init__.py
+## 3. pyext/\_\_init\_\_.py
 ```
 import os
 from pathlib import Path
