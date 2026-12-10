@@ -123,7 +123,7 @@ setup(
 # Python call Cpp
 ```
 项目根目录/
-├── py11ext/
+├── pyext/
 │   └── __init__.py
 ├── src/
 │   └── pyext.cpp
@@ -134,7 +134,7 @@ setup(
 ## 1. CMakeLists.txt
 ```CMakeLists.txt
 cmake_minimum_required(VERSION 3.21)
-set(PROJECT_NAME "py11ext")
+set(PROJECT_NAME "pyext")
 project(${PROJECT_NAME} LANGUAGES CXX)
 
 # 可通过CMAKE_ARGS来配置指定的python
@@ -160,6 +160,16 @@ pybind11_add_module(${MODULE_NAME} src/pyext.cpp)
 target_compile_features(${MODULE_NAME} PRIVATE cxx_std_23)
 target_include_directories(${MODULE_AME} PRIVATE ${OpenCV_INCLUDE_DIRS})
 target_link_directories(${MODULE_NAME} PRIVATE ${OpenCV_LIBS})
+
+# 从扩展模块所在目录查找
+if(APPLE)
+    # macOS 
+    set_target_properties(${MODULE_NAME} PROPERTIES INSTALL_RPATH "@loader_path")
+elseif(UNIX)
+    # Linux 
+    set_target_properties(${MODULE_NAME} PROPERTIES INSTALL_RPATH "$ORIGIN")
+endif()
+
 
 # 安装编译的cpp库
 install(TARGETS ${MODULE_NAME} LIBRARY DESTINATION ${PROJECT_NAME} RUNTIME DESTINATION ${PROJECT_NAME})
@@ -227,13 +237,14 @@ private:
     static double distance(double x, double y) {return std::hypot(x,y);}
 };
 
+// 此处的 _custom_core 与 CMakeLists.txt 中 set(MODULE_NAME "_custom_core") 模块名保持一致
 PYBIND11_MODULE(_custom_core, m){
     m.doc() = "Example of Python argument binding and OpenCV interop";
-    // pyext.add(2)
-    // pyext.add(2,3)
+    // result = pyext.add(2)
+    // result = pyext.add(2,3)
     m.def("add", [](int a, int b) {return a+b;}, py::arg("a"), py::arg("b")=1);
 
-    // pyext.scale_values([1,2,3], 2, offset=0.5)
+    // result = pyext.scale_values([1,2,3], 2, offset=0.5)
     m.def("scale_values", [](const std::vector<double>& values, double factor, std::optional<double> offset){
         std::vector<double> out;
         out.reserve(values.size());
@@ -241,7 +252,7 @@ PYBIND11_MODULE(_custom_core, m){
         return out;
     }, py::arg("values"), py::arg("factor")=1.0, py::kw_only(), py::arg("offset")=py::none());
 
-    //
+    // result = pyext.describe("demo", metadata={"tag": ["cpp", "python"]})
     m.def("describe", [](const std::string& name, bool enabled, py::object metadata) {
         py::dict result;
         result["name"] = name;
@@ -250,7 +261,7 @@ PYBIND11_MODULE(_custom_core, m){
         return result;
     }, py::arg("name"), py::arg("enabled")=true, py::arg("metadata")=py::none());
 
-    // 
+    // result = pyext.summarize(1， "two", flag=True)
     m.def("summarize", [](py::args args, py::kwargs kwargs){
         py::dict result;
         result["args"] = args;
@@ -258,20 +269,85 @@ PYBIND11_MODULE(_custom_core, m){
         return result;
     });
 
-    // 
+    // result = pyext.apply_callback(3, lambda x: x*10)
     m.def("apply_callback", [](double value, const py::function& callback){
         return callback(value);
     }, py::arg("value"), py::arg(callback));
 
-    //
+    // point = pyext.Point(1,2)
+    // print(point.x, point.y)
     py::class<Point>(m, "Point")
         .def(py::init<double, double>(), py::arg("x"), py::arg("y"))
         .def_readwrite("x", &Point::x)
         .def_readwrite("y", &Point::y);
 
+    // point2d = pyext::Point2d(1,2)
+    // print(point2d.origin().x) 
     py::class<Point2d>(m, "Point2d")
         .def(py::init<double,double>(), py::arg("x"), py::arg("y"))
         .def_property("x", &Point2d::x)
+        .def_property("y", &Point2d::y)
+        .def("move", &Point2d::move, py::arg("x"), py::arg("y"))
+        .def("translated", &Point2d::translated, py::arg("x"), py::arg("y"))
+        .def("distance_to", &Point2d::distance_to, py::arg("other"))
+        .def("distance_to_origin", &Point2d::distance_to_origin)
+        .def_static("origin", &Point2d::origin);
+
+    // result = pyext.translate(pyext.Point2d(1,2), x=3, y=4)
+    m.def("translate", &Point2d::translated, py::arg("point"), py::arg("x"), py::arg("y"));
+
+    // print("OpenCV Version: ", pyext.opencv_version())
+    m.def("opencv_version", [] {return std::string(CV_VERSION);});
+
+    // img = np.array([[[0,0,255],[0,255,0]]], dtype=np.int8)
+    // gray = pyext.grayscale(img)
+    m.def("grayscale", [](py::array_t<unsigned char, py::array::c_style> input){
+        auto img = input.request();
+        if (img.ndim!=3 || img.shape[2] !=3 || img.shape[0] <= 0 || img.shape[1] <=0)
+            throw py::value_error("expected a non-empty uint8 array with shape (height, width, 3) in BGR order");
+        if (img.shape[0] > INT_MAX || img.shape[1] > INT_MAX)
+            throw py::value_error("image dimensions exceed OpenCV limits");
+        cv::Mat src(static_cast<int>(img.shape[0]), static_cast<int>(img.shape[1]), CV_8UC3,img.ptr);
+        py::array_t<unsigned char> output({img.shape[0], img.shape[1]})
+        cv::Mat dst(src.rows, src.cols, CV_8UC1, output.mutable_data());
+        cv::cvtColor(src, dst, cv::COLOR_BGR2GRAY);
+        return output;
+    }, py::arg("image").noconvert(), "Convert a C-contiguous uint8 BGR image to grayscale.");
 }
 ```
 
+## 3. pyext/__init__.py
+```
+import os
+from pathlib import Path
+
+# 添加这个是 windows平台依赖的第三方库的共享库会与 pyd 文件存放在同一目录下
+# Linux 和 macOS 在 CMakeLists.txt 
+_dll_directory = os.add_dll_directory(str(Path(__file__).parent)) if os.name == "nt" else None
+# 此处的_custom_core 与 CMakeLists.txt 与 src/pyext.cpp 中模型的名称保持一致
+# pyext.cpp 会编译成 pyd 文件, 放置在 .venv/Lib/site-packages/pyext/_custom_core.cp313-win_amd64.pyd
+from ._custom_core import (
+    Point, Point2d, apply_callback, describe, grayscale, opencv_verison, scale_values, summarize, translate
+)
+
+__all__ = ["Point", "Point2d", "apply_callback", "describe", "grayscale", "opencv_verison", "scale_values", "summarize", "translate"]
+```
+
+## 4. pyproject.toml
+```toml
+[build-system]
+requires = ["scikit-build-core>=0.10", "pybind11>=2.13"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "pyext-example"
+version = "1.0.0"
+description = "A pybind11 and OpenCV wheel example"
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.23"]
+
+[tool.scikit-build]
+cmake.build-type = "Release"
+# pyext 是 __init__.py 文件所在的父目录
+wheel.packages = ["pyext"]
+```
